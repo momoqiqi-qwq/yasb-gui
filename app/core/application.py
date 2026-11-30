@@ -10,16 +10,21 @@ import threading
 import time
 from ctypes import POINTER, WINFUNCTYPE, c_int, c_void_p, cast, wintypes
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Tuple, Union
 
+from core.advanced_config import dump_mapping
+from core.button_defaults import ensure_button_css
 from core.config_manager import ConfigManager
 from core.constants import APP_ICON, IS_EXECUTABLE, LOG_PATH
+from core.file_history import unified_diff
 from core.localization import t
 from core.logger import error, warning
 from core.preferences import editor_options, get_preferences
 from core.schema_fetcher import is_database_valid
 from core.updater import app_updater, updater
 from core.win32_types import GWL_WNDPROC, MINMAXINFO, OFN_EXPLORER, OFN_OVERWRITEPROMPT, OPENFILENAMEW, WM_GETMINMAXINFO
+from core.yasb_schema import compatibility_errors
 from pages.app_settings import AppSettingsPage
 from pages.bars import BarsPage
 from pages.community import CommunityPage
@@ -31,6 +36,7 @@ from pages.widgets import WidgetsPage
 from typing_extensions import override
 from ui.controls import UIFactory
 from ui.loader import load_xaml
+from ui.motion import PageMotion, instrument_button
 from winrt.system import Array
 from winrt.windows.foundation import AsyncStatus, IPropertyValue
 from winrt.windows.ui.xaml.interop import TypeKind, TypeName
@@ -57,7 +63,9 @@ from winui3.microsoft.ui.xaml.controls import (
     NavigationViewSelectionChangedEventArgs,
     ProgressBar,
     ProgressRing,
+    ScrollViewer,
     TextBlock,
+    TextBox,
     XamlControlsResources,
 )
 from winui3.microsoft.ui.xaml.markup import (
@@ -68,6 +76,59 @@ from winui3.microsoft.ui.xaml.markup import (
 )
 from winui3.microsoft.ui.xaml.media import DesktopAcrylicBackdrop, FontFamily, MicaBackdrop
 from winui3.microsoft.ui.xaml.xamltypeinfo import XamlControlsXamlMetaDataProvider
+
+# NavigationViewItem tag -> localization key, so nav labels can be re-translated.
+_NAV_TAG_TO_TRANSLATION = {
+    "global": "nav_global",
+    "bars": "nav_bars",
+    "widgets": "nav_widgets",
+    "styles": "nav_styles",
+    "environment": "nav_environment",
+    "history": "history_title",
+    "community": "community_manager_title",
+    "backup": "nav_backup",
+    "app_settings": "nav_settings",
+}
+
+# Saved theme name -> (content theme, title bar theme).
+_THEME_MAP = {
+    "light": (ElementTheme.LIGHT, TitleBarTheme.LIGHT),
+    "dark": (ElementTheme.DARK, TitleBarTheme.DARK),
+}
+
+# Size of the OPENFILENAMEW filename buffer (MAX_PATH).
+_FILENAME_BUFFER_SIZE = 260
+
+_WNDPROC = WINFUNCTYPE(
+    ctypes.c_longlong,
+    wintypes.HWND,
+    wintypes.UINT,
+    wintypes.WPARAM,
+    wintypes.LPARAM,
+)
+
+_USER32 = None
+
+
+def _configure_user32():
+    """Return user32 with the prototypes the window hook relies on, set up once."""
+    global _USER32
+    if _USER32 is None:
+        user32 = ctypes.windll.user32
+        user32.GetWindowLongPtrW.restype = c_void_p
+        user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, c_int]
+        user32.SetWindowLongPtrW.restype = c_void_p
+        user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, c_int, c_void_p]
+        user32.CallWindowProcW.restype = ctypes.c_longlong
+        user32.CallWindowProcW.argtypes = [
+            c_void_p,
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        _USER32 = user32
+    return _USER32
 
 
 class ConfiguratorApp(Application, IXamlMetadataProvider):
@@ -94,6 +155,9 @@ class ConfiguratorApp(Application, IXamlMetadataProvider):
         self._config_load_error = None
         self._saving = False
         self._navigation_motion = None
+        self._hwnd = None  # Cached top-level window handle for Win32 interop
+        self._nav_routes = None  # tag -> page handler, built on first navigation
+        self._footer_actions = {"backup": self._backup_config}  # tag -> footer action
 
         # App update state
         self._update_available = False
@@ -108,6 +172,9 @@ class ConfiguratorApp(Application, IXamlMetadataProvider):
         self._history_page = HistoryPage(self)
         self._community_page = CommunityPage(self)
         self._app_settings_page = AppSettingsPage(self)
+        from core.github_backup import get_github_backup_service
+
+        self._github_backup = get_github_backup_service(self._config_manager)
 
     @override
     def _on_launched(self, args: LaunchActivatedEventArgs):
@@ -483,7 +550,6 @@ class ConfiguratorApp(Application, IXamlMetadataProvider):
         save_btn = self._nav_view.find_name("SaveButton").as_(Button)
         self._save_button = save_btn
         later_btn = self._nav_view.find_name("LaterButton").as_(Button)
-        from ui.motion import instrument_button
 
         instrument_button(save_btn)
         instrument_button(later_btn)
@@ -530,24 +596,17 @@ class ConfiguratorApp(Application, IXamlMetadataProvider):
 
     def _set_min_window_size(self, min_width: int, min_height: int):
         """Set minimum window size using WM_GETMINMAXINFO."""
-        user32 = ctypes.windll.user32
-        hwnd = user32.FindWindowW(None, self._window.title)
+        user32 = _configure_user32()
+        # Resolve the handle once: the window title changes when the UI language does.
+        hwnd = self._hwnd or user32.FindWindowW(None, self._window.title)
         if not hwnd:
             return
+        self._hwnd = hwnd
 
         # Get DPI scale
         scale = user32.GetDpiForWindow(hwnd) / 96.0
         self._min_w = int(min_width * scale)
         self._min_h = int(min_height * scale)
-
-        WNDPROC = WINFUNCTYPE(ctypes.c_longlong, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
-
-        user32.GetWindowLongPtrW.restype = c_void_p
-        user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, c_int]
-        user32.SetWindowLongPtrW.restype = c_void_p
-        user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, c_int, c_void_p]
-        user32.CallWindowProcW.restype = ctypes.c_longlong
-        user32.CallWindowProcW.argtypes = [c_void_p, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 
         orig_proc = user32.GetWindowLongPtrW(hwnd, GWL_WNDPROC)
 
@@ -558,7 +617,7 @@ class ConfiguratorApp(Application, IXamlMetadataProvider):
                 info.ptMinTrackSize.y = self._min_h
             return user32.CallWindowProcW(orig_proc, h, msg, wp, lp)
 
-        self._wnd_proc = WNDPROC(wnd_proc)  # prevent GC
+        self._wnd_proc = _WNDPROC(wnd_proc)  # prevent GC
         user32.SetWindowLongPtrW(hwnd, GWL_WNDPROC, cast(self._wnd_proc, c_void_p))
 
     def _set_window_icon(self):
@@ -572,49 +631,27 @@ class ConfiguratorApp(Application, IXamlMetadataProvider):
         root = self._window.content.as_(FrameworkElement)
         title_bar = self._window.app_window.title_bar
 
-        if theme == "light":
-            root.requested_theme = ElementTheme.LIGHT
-            title_bar.preferred_theme = TitleBarTheme.LIGHT
-        elif theme == "dark":
-            root.requested_theme = ElementTheme.DARK
-            title_bar.preferred_theme = TitleBarTheme.DARK
-        else:
-            root.requested_theme = ElementTheme.DEFAULT
-            title_bar.preferred_theme = TitleBarTheme.USE_DEFAULT_APP_MODE
+        element_theme, title_bar_theme = _THEME_MAP.get(
+            theme, (ElementTheme.DEFAULT, TitleBarTheme.USE_DEFAULT_APP_MODE)
+        )
+        root.requested_theme = element_theme
+        title_bar.preferred_theme = title_bar_theme
 
     def _cache_nav_items(self):
         """Cache navigation items by their tag for later updates."""
-        tag_to_translation = {
-            "global": "nav_global",
-            "bars": "nav_bars",
-            "widgets": "nav_widgets",
-            "styles": "nav_styles",
-            "environment": "nav_environment",
-            "history": "history_title",
-            "community": "community_manager_title",
-            "backup": "nav_backup",
-            "app_settings": "nav_settings",
-        }
+        self._cache_nav_items_in(self._nav_view.menu_items)
+        self._cache_nav_items_in(self._nav_view.footer_menu_items)
 
-        # Menu items
-        for i in range(self._nav_view.menu_items.size):
+    def _cache_nav_items_in(self, items):
+        """Cache the NavigationViewItems of one item collection by translated key."""
+        for i in range(items.size):
             try:
-                item = self._nav_view.menu_items.get_at(i).as_(NavigationViewItem)
+                item = items.get_at(i).as_(NavigationViewItem)
                 tag = self._get_tag(item)
-                if tag and tag in tag_to_translation:
-                    self._nav_items[tag_to_translation[tag]] = item
+                if tag and tag in _NAV_TAG_TO_TRANSLATION:
+                    self._nav_items[_NAV_TAG_TO_TRANSLATION[tag]] = item
             except Exception:
-                pass
-
-        # Footer items
-        for i in range(self._nav_view.footer_menu_items.size):
-            try:
-                item = self._nav_view.footer_menu_items.get_at(i).as_(NavigationViewItem)
-                tag = self._get_tag(item)
-                if tag and tag in tag_to_translation:
-                    self._nav_items[tag_to_translation[tag]] = item
-            except Exception:
-                pass  # Skip separators
+                pass  # Separators and non-item entries have no tag
 
     def update_nav_labels(self):
         """Update navigation labels with current language translations."""
@@ -640,7 +677,7 @@ class ConfiguratorApp(Application, IXamlMetadataProvider):
             if tag_obj is None:
                 return None
             return tag_obj.as_(IPropertyValue).get_string()
-        except:
+        except Exception:
             return None
 
     def _on_nav_selection_changed(self, sender, args: NavigationViewSelectionChangedEventArgs):
@@ -659,24 +696,23 @@ class ConfiguratorApp(Application, IXamlMetadataProvider):
             if not tag:
                 return
 
-            routes = {
-                "global": self._global_page.show,
-                "bars": self._bars_page.show,
-                "widgets": self._widgets_page.show,
-                "styles": self._styles_page.show,
-                "environment": self._env_page.show,
-                "app_settings": self._app_settings_page.show,
-                "history": self._history_page.show,
-                "community": self._community_page.show,
-            }
+            if self._nav_routes is None:
+                self._nav_routes = {
+                    "global": self._global_page.show,
+                    "bars": self._bars_page.show,
+                    "widgets": self._widgets_page.show,
+                    "styles": self._styles_page.show,
+                    "environment": self._env_page.show,
+                    "app_settings": self._app_settings_page.show,
+                    "history": self._history_page.show,
+                    "community": self._community_page.show,
+                }
 
-            handler = routes.get(tag)
+            handler = self._nav_routes.get(tag)
             if handler:
                 previous = self._content_area.content
                 handler()
                 if self._content_area.content != previous:
-                    from ui.motion import PageMotion
-
                     if self._navigation_motion is None:
                         self._navigation_motion = PageMotion(self._content_area)
                     self._navigation_motion.play()
@@ -695,15 +731,23 @@ class ConfiguratorApp(Application, IXamlMetadataProvider):
             if not tag:
                 return
 
-            actions = {
-                "backup": self._backup_config,
-            }
-
-            handler = actions.get(tag)
+            handler = self._footer_actions.get(tag)
             if handler:
                 handler()
         except Exception as e:
             error(f"Footer action error: {e}", exc_info=True)
+
+    def _refresh_current_page(self):
+        """Re-render the page for the currently selected navigation item."""
+        if self._nav_view is None:
+            return
+        selected = self._nav_view.selected_item
+        if not selected:
+            return
+        tag = self._get_tag(selected.as_(NavigationViewItem))
+        handler = (self._nav_routes or {}).get(tag)
+        if handler:
+            handler()
 
     def _save_config(self, on_saved=None, approved=None):
         """Save configuration to disk - only saves what has changed."""
@@ -723,17 +767,17 @@ class ConfiguratorApp(Application, IXamlMetadataProvider):
 
         def finish(content=None):
             try:
-                if self._unsaved_config and not (
-                    manager.save_config(approved=approved) if approved else manager.save_config()
-                ):
+                if self._unsaved_config and not manager.save_config(approved=approved):
                     raise OSError(t("save_config_failed"))
                 if self._unsaved_styles:
                     if not isinstance(content, str):
                         raise ValueError(t("save_editor_not_ready"))
-                    if not (
-                        manager.save_styles(content, approved=approved) if approved else manager.save_styles(content)
-                    ):
+                    if not manager.save_styles(content, approved=approved):
                         raise OSError(t("save_styles_failed"))
+                if self._unsaved_config or self._unsaved_styles:
+                    github_backup = getattr(self, "_github_backup", None)
+                    if github_backup is not None:
+                        github_backup.notify_local_save()
                 self.mark_saved()
                 if on_saved and not self._unsaved_changes:
                     self._saving = False
@@ -746,13 +790,10 @@ class ConfiguratorApp(Application, IXamlMetadataProvider):
                 else:
                     self._show_save_error(str(exc))
             finally:
-                self._saving = False
-                self._save_button.is_enabled = True
+                self._end_saving()
 
         try:
             if self._unsaved_config:
-                from core.yasb_schema import compatibility_errors
-
                 issues = compatibility_errors(self._config_manager.config)
                 if issues:
                     message = UIFactory.escape_xml("\n".join(issues[:10]))
@@ -764,8 +805,7 @@ class ConfiguratorApp(Application, IXamlMetadataProvider):
                     )
                     dialog.show_async()
                     return
-            self._saving = True
-            self._save_button.is_enabled = False
+            self._begin_saving()
             if self._unsaved_styles and self._styles_webview and self._styles_page._editor_ready:
 
                 def retrieved(op, status):
@@ -773,22 +813,19 @@ class ConfiguratorApp(Application, IXamlMetadataProvider):
                         try:
                             content = json.loads(op.get_results())
                         except Exception as exc:
-                            self._saving = False
-                            self._save_button.is_enabled = True
+                            self._end_saving()
                             self._show_save_error(str(exc))
                             return
                         finish(content)
                     else:
-                        self._saving = False
-                        self._save_button.is_enabled = True
+                        self._end_saving()
                         self._show_save_error(t("save_editor_not_ready"))
 
                 self._styles_webview.execute_script_async("getContent()").completed = retrieved
             else:
                 finish(self._styles_page._draft_content)
         except Exception as e:
-            self._saving = False
-            self._save_button.is_enabled = True
+            self._end_saving()
             error(f"Save error: {e}", exc_info=True)
             self._show_save_error(str(e))
 
@@ -806,12 +843,6 @@ class ConfiguratorApp(Application, IXamlMetadataProvider):
         self.mark_saved()
 
     def _show_external_conflict(self, on_saved=None):
-        from pathlib import Path
-
-        from core.advanced_config import dump_mapping
-        from core.file_history import unified_diff
-        from winui3.microsoft.ui.xaml.controls import ScrollViewer, TextBox
-
         filenames = (["config.yaml"] if self._unsaved_config else []) + (["styles.css"] if self._unsaved_styles else [])
         changed = self._config_manager.external_changes(filenames)
         dialog = self.create_dialog(
@@ -852,9 +883,7 @@ class ConfiguratorApp(Application, IXamlMetadataProvider):
                 try:
                     for filename in changed:
                         self._reload_disk_file(filename)
-                    self._on_nav_selection_changed(
-                        None, type("Selection", (), {"selected_item": self._nav_view.selected_item})()
-                    )
+                    self._refresh_current_page()
                 except Exception as exc:
                     self._show_save_error(str(exc))
 
@@ -872,8 +901,6 @@ class ConfiguratorApp(Application, IXamlMetadataProvider):
 
     def stage_button_styles(self):
         """Keep generated button styles in the same draft and save flow as user CSS."""
-        from core.button_defaults import ensure_button_css
-
         page = self._styles_page
         current = page._draft_content
         if current is None:
@@ -902,28 +929,36 @@ class ConfiguratorApp(Application, IXamlMetadataProvider):
         else:
             self._unsaved_config = self._config_manager.has_config_changed()
 
-        self._unsaved_changes = self._unsaved_config or self._unsaved_styles
-        self._update_save_button_style()
+        self._sync_save_state()
 
     def mark_saved(self):
         """Mark that changes have been saved and reset save button style."""
         self._unsaved_config = self._config_manager.has_config_changed()
         draft = self._styles_page._draft_content
         self._unsaved_styles = draft is not None and self._config_manager.has_styles_changed(draft)
+        self._sync_save_state()
+
+    def _sync_save_state(self):
+        """Recompute the combined dirty flag and refresh the save affordances."""
         self._unsaved_changes = self._unsaved_config or self._unsaved_styles
         self._update_save_button_style()
+
+    def _begin_saving(self):
+        """Mark a save as in flight and disable the save button while it runs."""
+        self._saving = True
+        self._save_button.is_enabled = False
+
+    def _end_saving(self):
+        """Clear the in-flight save marker and let the user save again."""
+        self._saving = False
+        if self._save_button is not None:
+            self._save_button.is_enabled = True
 
     def _update_save_button_style(self):
         """Show or hide the unsaved changes InfoBar."""
         if self._unsaved_infobar is None:
             return
-        try:
-            if self._unsaved_changes:
-                self._unsaved_infobar.is_open = True
-            else:
-                self._unsaved_infobar.is_open = False
-        except Exception as e:
-            error(f"Error updating InfoBar visibility: {e}")
+        self._unsaved_infobar.is_open = bool(self._unsaved_changes)
 
     def _on_window_closed(self, sender, args):
         """Handle window close event - show dialog if unsaved changes."""
@@ -948,8 +983,6 @@ class ConfiguratorApp(Application, IXamlMetadataProvider):
         dialog = self.create_dialog(dialog_xaml)
 
         def closed(s, e):
-            from winui3.microsoft.ui.xaml.controls import ContentDialogButton
-
             if e.result == ContentDialogButton.PRIMARY:
                 self._save_config(on_saved=self._window.close)
             elif e.result == ContentDialogButton.SECONDARY:
@@ -966,7 +999,7 @@ class ConfiguratorApp(Application, IXamlMetadataProvider):
     def _backup_config(self):
         """Backup config folder as a zip file."""
 
-        file_buffer = ctypes.create_unicode_buffer(260)
+        file_buffer = ctypes.create_unicode_buffer(_FILENAME_BUFFER_SIZE)
         file_buffer.value = f"yasb_config_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
 
         ofn = OPENFILENAMEW()
@@ -974,8 +1007,8 @@ class ConfiguratorApp(Application, IXamlMetadataProvider):
         ofn.hwndOwner = ctypes.windll.user32.GetActiveWindow()
         ofn.lpstrFilter = "ZIP Archive (*.zip)\0*.zip\0"
         ofn.lpstrFile = ctypes.cast(file_buffer, wintypes.LPWSTR)
-        ofn.nMaxFile = 260
-        ofn.lpstrTitle = "Export Config"
+        ofn.nMaxFile = _FILENAME_BUFFER_SIZE
+        ofn.lpstrTitle = t("export_config_title")
         ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT
         ofn.lpstrDefExt = "zip"
 

@@ -119,6 +119,9 @@ def save_harness(config, draft):
         errors=[],
     )
     harness.mark_saved = lambda: ConfiguratorApp.mark_saved(harness)
+    harness._begin_saving = lambda: ConfiguratorApp._begin_saving(harness)
+    harness._end_saving = lambda: ConfiguratorApp._end_saving(harness)
+    harness._sync_save_state = lambda: ConfiguratorApp._sync_save_state(harness)
     harness._show_save_error = harness.errors.append
     return harness, operation
 
