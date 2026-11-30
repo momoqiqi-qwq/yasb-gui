@@ -22,6 +22,7 @@ from core.constants import (
     WEBVIEW_CACHE_DIR,
     YASB_SITE,
 )
+from core.github_backup import get_github_backup_service
 from core.localization import get_instance as get_localization
 from core.localization import t
 from core.logger import error
@@ -38,12 +39,14 @@ from winui3.microsoft.ui.xaml.controls import (
     Border,
     ComboBox,
     ComboBoxItem,
+    ContentDialogButton,
     Expander,
     FontIcon,
     Grid,
     HyperlinkButton,
     Image,
     Page,
+    PasswordBox,
     ProgressBar,
     StackPanel,
     TextBlock,
@@ -225,6 +228,7 @@ class AppSettingsPage:
             main_panel.children.append(editor_expander)
 
             main_panel.children.append(self._create_workflow_settings_expander())
+            main_panel.children.append(self._create_github_backup_expander())
 
             # Widget Schema Database card
             schema_card = self._create_schema_update_card()
@@ -470,6 +474,227 @@ class AppSettingsPage:
             lambda s, e: setattr(self._app._nav_view, "selected_item", self._app._nav_items["history_title"])
         )
         panel.children.append(history_button)
+        expander.content = panel
+        return expander
+
+    def _create_github_backup_expander(self):
+        """Create the private GitHub configuration backup controls."""
+        expander = self._ui.create_expander(t("settings_github_backup"), t("settings_github_backup_desc"))
+        panel = self._ui.create_stack_panel(spacing=8)
+        service = get_github_backup_service(self._app._config_manager)
+
+        hint = self._ui.create_text_block(t("settings_github_backup_security"), wrap=True, secondary=True)
+        panel.children.append(hint)
+
+        repository = self._ui.create_textbox(
+            t("settings_github_backup_repository"),
+            self._prefs.get("github_backup_repository", "") or "",
+        )
+        branch = self._ui.create_textbox(
+            t("settings_github_backup_branch"),
+            self._prefs.get("github_backup_branch", "main") or "main",
+        )
+        token = PasswordBox()
+        token.header = t("settings_github_backup_token")
+        token.placeholder_text = t("settings_github_backup_token_placeholder")
+        token.min_width = 360
+        token.horizontal_alignment = 3  # Stretch
+        panel.children.append(repository)
+        panel.children.append(branch)
+        panel.children.append(token)
+
+        status = self._ui.create_text_block("", wrap=True, secondary=True)
+        panel.children.append(status)
+
+        connect_row = self._ui.create_stack_panel(spacing=8, orientation="Horizontal")
+        verify = self._ui.create_styled_button(t("settings_github_backup_verify"), padding="12,6")
+        create = self._ui.create_styled_button(t("settings_github_backup_create"), padding="12,6")
+        connect_row.children.append(verify)
+        connect_row.children.append(create)
+        panel.children.append(connect_row)
+
+        auto_row = self._ui.create_stack_panel(spacing=8, orientation="Horizontal")
+        auto = self._ui.create_toggle(
+            t("settings_github_backup_auto"),
+            bool(self._prefs.get("github_auto_backup_enabled", False)),
+            t("setting_on"),
+            t("setting_off"),
+        )
+        interval = self._ui.create_simple_combobox(min_width=160)
+        interval_values = [5, 15, 30, 60, 120, 360, 720, 1440]
+        interval_labels = {
+            5: t("settings_github_backup_interval_minutes", minutes=5),
+            15: t("settings_github_backup_interval_minutes", minutes=15),
+            30: t("settings_github_backup_interval_minutes", minutes=30),
+            60: t("settings_github_backup_interval_minutes", minutes=60),
+            120: t("settings_github_backup_interval_minutes", minutes=120),
+            360: t("settings_github_backup_interval_minutes", minutes=360),
+            720: t("settings_github_backup_interval_minutes", minutes=720),
+            1440: t("settings_github_backup_interval_minutes", minutes=1440),
+        }
+        current_interval = self._prefs.get("github_auto_backup_interval_minutes", 60)
+        try:
+            current_interval = int(current_interval)
+        except (TypeError, ValueError):
+            current_interval = 60
+        for value in interval_values:
+            interval.items.append(self._ui.create_combobox_item(interval_labels[value], str(value)))
+        interval.selected_index = interval_values.index(current_interval) if current_interval in interval_values else 3
+        auto_row.children.append(auto)
+        auto_row.children.append(interval)
+        panel.children.append(auto_row)
+
+        actions = self._ui.create_stack_panel(spacing=8, orientation="Horizontal")
+        backup = self._ui.create_styled_button(t("settings_github_backup_now"), padding="12,6")
+        refresh = self._ui.create_button(t("settings_github_backup_refresh"))
+        delete = self._ui.create_danger_button(t("settings_github_backup_delete"))
+        actions.children.append(backup)
+        actions.children.append(refresh)
+        actions.children.append(delete)
+        panel.children.append(actions)
+
+        history = self._ui.create_text_block(t("settings_github_backup_history_empty"), wrap=True, secondary=True)
+        panel.children.append(history)
+
+        def set_status(message):
+            status.text = str(message)
+
+        def run_async(operation, on_success=None):
+            verify.is_enabled = False
+            create.is_enabled = False
+            backup.is_enabled = False
+            refresh.is_enabled = False
+            delete.is_enabled = False
+
+            def worker():
+                try:
+                    result = operation()
+                    def complete():
+                        if on_success:
+                            on_success(result)
+                        verify.is_enabled = True
+                        create.is_enabled = True
+                        backup.is_enabled = True
+                        refresh.is_enabled = True
+                        delete.is_enabled = True
+                    self._app._window.dispatcher_queue.try_enqueue(complete)
+                except Exception as exc:
+                    message = str(exc)
+
+                    def failed():
+                        set_status(message)
+                        verify.is_enabled = True
+                        create.is_enabled = True
+                        backup.is_enabled = True
+                        refresh.is_enabled = True
+                        delete.is_enabled = True
+                    self._app._window.dispatcher_queue.try_enqueue(failed)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def read_connection_values():
+            return repository.text.strip(), branch.text.strip() or "main", token.password.strip()
+
+        def verify_connection(sender, args):
+            repo, selected_branch, token_value = read_connection_values()
+            if not token_value and not service.has_token():
+                set_status(t("settings_github_backup_token_required"))
+                return
+
+            def operation():
+                return service.connect(repo, selected_branch, token_value, create_if_missing=False)
+
+            run_async(operation, lambda result: set_status(t("settings_github_backup_connected", result=result)))
+
+        def create_connection(sender, args):
+            _, selected_branch, token_value = read_connection_values()
+            if not token_value:
+                set_status(t("settings_github_backup_token_required"))
+                return
+            dialog = self._app.create_dialog(
+                '<ContentDialog xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" '
+                f'Title="{UIFactory.escape_xml(t("settings_github_backup_create_confirm_title"))}" '
+                f'PrimaryButtonText="{UIFactory.escape_xml(t("settings_github_backup_create"))}" '
+                f'CloseButtonText="{UIFactory.escape_xml(t("common_cancel"))}">'
+                f'<TextBlock TextWrapping="Wrap" Text="{UIFactory.escape_xml(t("settings_github_backup_create_confirm_body", name=service.default_repository_name))}"/>'
+                "</ContentDialog>"
+            )
+
+            def closed(sender, event):
+                if event.result != ContentDialogButton.PRIMARY:
+                    return
+                set_status(t("settings_github_backup_create_confirm"))
+
+                def operation():
+                    return service.connect("", selected_branch, token_value, create_if_missing=True)
+
+                run_async(operation, lambda result: set_status(t("settings_github_backup_connected", result=result)))
+
+            dialog.add_closed(closed)
+            dialog.show_async()
+
+        def auto_changed(sender, args):
+            self._prefs.set("github_auto_backup_enabled", bool(auto.is_on))
+            service.notify_local_save()
+
+        def interval_changed(sender, args):
+            index = interval.selected_index
+            if 0 <= index < len(interval_values):
+                self._prefs.set("github_auto_backup_interval_minutes", interval_values[index])
+
+        def show_history(entries):
+            if not entries:
+                history.text = t("settings_github_backup_history_empty")
+                return
+            history.text = "\n".join(f"{entry.name}  ·  {entry.display_size}" for entry in entries)
+
+        def backup_now(sender, args):
+            if not service.is_connected():
+                set_status(t("settings_github_backup_not_connected"))
+                return
+            run_async(
+                service.backup_now,
+                lambda entry: set_status(t("settings_github_backup_uploaded", name=entry.name)),
+            )
+
+        def refresh_history(sender, args):
+            if not service.is_connected():
+                set_status(t("settings_github_backup_not_connected"))
+                return
+            run_async(service.list_backups, lambda entries: show_history(entries))
+
+        def delete_remote(sender, args):
+            if not service.is_connected():
+                set_status(t("settings_github_backup_not_connected"))
+                return
+            dialog = self._app.create_dialog(
+                '<ContentDialog xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" '
+                f'Title="{UIFactory.escape_xml(t("settings_github_backup_delete_confirm_title"))}" '
+                f'PrimaryButtonText="{UIFactory.escape_xml(t("settings_github_backup_delete"))}" '
+                f'CloseButtonText="{UIFactory.escape_xml(t("common_cancel"))}">'
+                f'<TextBlock TextWrapping="Wrap" Text="{UIFactory.escape_xml(t("settings_github_backup_delete_confirm"))}"/>'
+                "</ContentDialog>"
+            )
+
+            def closed(sender, args):
+                if args.result != ContentDialogButton.PRIMARY:
+                    return
+                run_async(
+                    service.delete_remote_backups,
+                    lambda count: (set_status(t("settings_github_backup_deleted", count=count)), show_history([])),
+                )
+
+            dialog.add_closed(closed)
+            dialog.show_async()
+
+        verify.add_click(verify_connection)
+        create.add_click(create_connection)
+        auto.add_toggled(auto_changed)
+        interval.add_selection_changed(interval_changed)
+        backup.add_click(backup_now)
+        refresh.add_click(refresh_history)
+        delete.add_click(delete_remote)
+
         expander.content = panel
         return expander
 
@@ -966,7 +1191,7 @@ class AppSettingsPage:
                         filepath = os.path.join(dirpath, filename)
                         try:
                             total_size += os.path.getsize(filepath)
-                        except OSError, IOError:
+                        except (OSError, IOError):
                             pass
         return total_size
 
@@ -1048,13 +1273,13 @@ class AppSettingsPage:
                         filepath = os.path.join(root, name)
                         try:
                             os.remove(filepath)
-                        except OSError, PermissionError:
+                        except (OSError, PermissionError):
                             pass  # Skip locked files (e.g., app.log)
                     for name in dirs:
                         dirpath = os.path.join(root, name)
                         try:
                             os.rmdir(dirpath)
-                        except OSError, PermissionError:
+                        except (OSError, PermissionError):
                             pass  # Skip non-empty or locked dirs
 
         # Restart the app
